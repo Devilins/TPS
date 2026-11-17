@@ -1,6 +1,24 @@
 {% extends 'tph_system/base.html' %}
 {% load static %}
 
+{% block func_buttons %}
+{% if can_select_date %}
+    <li class="nav-item">
+        <div class="nav-link">
+            <div class="card text-primary border-primary" style="width: 160px;">
+                <div class="card-header">Дата ролей:</div>
+                <div class="card-body">
+                    <form method="get" id="date-filter-form">
+                        {{ date_filter.form.selected_date }}
+                        {{ date_filter.form.selected_date.errors }}
+                    </form>
+                </div>
+            </div>
+        </div>
+    </li>
+{% endif %}
+{% endblock func_buttons %}
+
 {% block content %}
 <div class="container cont_store">
     <div class="card shadow col-xl-6 col-lg-8 col-md-10">
@@ -15,9 +33,10 @@
         </div>
 
         <!-- Таблица с формой изменения ролей -->
-        <form method="post">
+        <form method="post" action="{% url 'position_select' %}{% if can_select_date %}?{{ date_filter_query }}{% endif %}">
             {% csrf_token %}
             {{ formset.management_form }}
+            {{ formset.non_form_errors }}
             <table class="table table-hover table-bordered align-middle" id="tableCons">
                 <thead>
                     <tr>
@@ -37,19 +56,39 @@
                         {% endif %}
                         <td>
                             {{ form.position }}
+                            {{ form.position.errors }}
                             {# Скрытое поле для ID объекта #}
                             {{ form.id }}
+                            {{ form.id.errors }}
+                            {{ form.non_field_errors }}
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr>
+                        <td colspan="{% if can_select_date or inform_store_view_flag %}3{% else %}2{% endif %}" class="text-center text-muted">
+                            На выбранную дату доступных смен нет.
                         </td>
                     </tr>
                     {% endfor %}
                 </tbody>
             </table>
             <div style="text-align: center; margin-bottom: 15px;">
+                {% if formset.total_form_count %}
                 <button class="btn btn-success" type="submit">Сохранить</button>
+                {% endif %}
                 <a class="btn btn-warning" href="{% url 'sales' %}" role="button">Отмена</a>
             </div>
 
         </form>
     </div>
 </div>
+{% if can_select_date %}
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    $('#id_selected_date').on('change', function() {
+        document.getElementById('date-filter-form').submit();
+    });
+});
+</script>
+{% endif %}
 {% endblock %}

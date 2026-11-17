@@ -682,7 +682,8 @@ class PositionSelectForm(ModelForm):
 PositionSelectFormSet = modelformset_factory(
     Schedule,
     form=PositionSelectForm,
-    extra=0
+    extra=0,
+    edit_only=True,
 )
 
 

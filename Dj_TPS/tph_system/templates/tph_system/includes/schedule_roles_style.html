@@ -1,0 +1,81 @@
+<style>
+/* Стили идут вместе с карточкой, независимо от кэша общего styles.css. */
+#store_card .card-title {
+    margin-bottom: 0;
+    font-size: 18px;
+    font-weight: 500;
+}
+#store_card .card-body {
+    font-size: 14px;
+}
+#store_card .schedule-store-row {
+    display: grid;
+    grid-template-columns: minmax(85px, 1fr) minmax(0, 2fr);
+    gap: 14px;
+}
+#store_card .schedule-store-name {
+    font-style: italic;
+    overflow-wrap: anywhere;
+}
+#store_card .schedule-store-people {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+}
+#store_card .schedule-staff-row {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin: 0;
+}
+#store_card .schedule-role-badge {
+    display: inline-block;
+    flex-shrink: 0;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+    background: #edf0f2;
+    color: #59616a;
+}
+#store_card .schedule-role-badge--admin { background: #dceaff; color: #245ba5; }
+#store_card .schedule-role-badge--photo { background: #dff2e7; color: #247044; }
+#store_card .schedule-role-badge--universal { background: #ece1fb; color: #7040a2; }
+#store_card .schedule-role-badge--super-universal { background: #fff3bf; color: #806000; }
+#store_card .schedule-role-badge--admin-retouch { background: #ffe0dc; color: #9e3b31; }
+#store_card .schedule-role-badge--retouch { background: #d8f1f1; color: #206869; }
+#store_card .schedule-role-badge--video { background: #fbe1ec; color: #943963; }
+#store_card .schedule-role-badge--outgoing { background: #ffebd3; color: #955511; }
+#store_card .schedule-staff-name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+#store_card .schedule-staff-time {
+    color: #687079;
+    white-space: nowrap;
+}
+#store_card .schedule-role-legend {
+    font-size: 12px;
+    color: #59616a;
+}
+#store_card .schedule-role-legend summary {
+    cursor: pointer;
+}
+#store_card .schedule-role-legend-list {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 7px 16px;
+}
+@media (max-width: 575.98px) {
+    #store_card .schedule-store-row {
+        grid-template-columns: 1fr;
+        gap: 9px;
+    }
+    #store_card .schedule-role-legend-list {
+        grid-template-columns: 1fr;
+    }
+}
+</style>

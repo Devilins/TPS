@@ -1,5 +1,6 @@
 {% extends 'tph_system/base.html' %}
 {% load static %}
+{% load schedule_roles %}
 
 {% block func_buttons %}
 <!-- Кнопка модального окна для ввода новых примеров -->
@@ -98,6 +99,7 @@
 
 <div class="container cont_store">
     {% if perms.tph_system.main_page_view_cards or perms.tph_system.view_all_staff_schedule %}
+    {% include 'tph_system/includes/schedule_roles_style.html' %}
     <div class="row align-items-start gy-3">
         <div class="col-xxl-4 col-xl-5 col-lg-6 col-md-6">
             <div class="card shadow" id="store_card">
@@ -111,19 +113,28 @@
                         {% regroup sch by store as sch_list %}
                         {% for s in sch_list %}
                         <li class="list-group-item">
-                            <div class="row justify-content-md-center">
-                                <div class="col">
-                                    <i>{{ s.grouper }}</i>
+                            <div class="schedule-store-row">
+                                <div class="schedule-store-name">
+                                    {{ s.grouper }}
                                 </div>
-                                <div class="col-6">
+                                <div class="schedule-store-people">
                                     {% for stf in s.list %}
-                                        {{ stf.staff }}{% if stf.work_time %} - {{ stf.work_time }}{% endif %} <br>
+                                        {% schedule_staff_row stf %}
                                     {% endfor %}
                                 </div>
                             </div>
                         </li>
                         {% endfor %}
                     </ul>
+                    <details class="schedule-role-legend mt-3">
+                        <summary>Расшифровка ролей</summary>
+                        {% schedule_role_legend as role_legend %}
+                        <ul class="schedule-role-legend-list list-unstyled mb-0 mt-2">
+                            {% for role in role_legend %}
+                                <li><strong>{{ role.short }}</strong> — {{ role.name }}</li>
+                            {% endfor %}
+                        </ul>
+                    </details>
                 </div>
             </div>
         </div>

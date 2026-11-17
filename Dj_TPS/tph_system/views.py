@@ -7,6 +7,7 @@ from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.db.models.functions import TruncDay, TruncWeek
 from django.urls import reverse_lazy, reverse
+from django.utils import timezone
 from django.db.transaction import atomic
 from django.http import JsonResponse, HttpResponseRedirect, Http404
 from django.shortcuts import render, redirect, get_object_or_404
@@ -1656,37 +1657,60 @@ def update_workvac_schedule(request):
 
 @login_required
 @permission_required(perm='tph_system.add_sales', raise_exception=True)
+@atomic
 def m_position_select(request):
     auth_user = request.user
-    stf_wrk_stores_list = fx_stores_stf_working_list(datetime.now(), auth_user)
-    inform_store_view_flag = False
-    if stf_wrk_stores_list:
-        store_staff_working_obj = stf_wrk_stores_list[0]
-        if len(stf_wrk_stores_list) > 1:
-            inform_store_view_flag = True
-    else:
-        store_staff_working_obj = None
+    can_select_date = auth_user.has_perm('tph_system.user_sales_view_all')
+    selected_date = timezone.localdate()
+    date_filter = None
+    date_is_valid = True
+    if can_select_date:
+        date_filter = MainPageFilter(
+            {'selected_date': request.GET.get('selected_date') or selected_date.strftime('%d.%m.%Y')},
+            queryset=Schedule.objects.none(),
+        )
+        date_is_valid = date_filter.form.is_valid()
+        if date_is_valid:
+            selected_date = date_filter.form.cleaned_data['selected_date']
 
-    if auth_user.has_perm('tph_system.user_sales_view_all'):
-        today_sch = Schedule.objects.filter(date=datetime.now())
-    else:
-        if stf_wrk_stores_list:
-            today_sch = Schedule.objects.filter(date=datetime.now(), store__in=stf_wrk_stores_list)
-        else:
-            today_sch = Schedule.objects.filter(date=datetime.now(), store=store_staff_working_obj)
+    # Без права просмотра всех точек сервер игнорирует выбранную в URL дату.
+    stores = [] if can_select_date else (fx_stores_stf_working_list(selected_date, auth_user) or [])
+    store_staff_working_obj = stores[0] if stores else None
+    inform_store_view_flag = len(stores) > 1
+    selected_sch = Schedule.objects.filter(date=selected_date)
+    if not can_select_date:
+        selected_sch = selected_sch.filter(store__in=stores)
+    if not date_is_valid:
+        selected_sch = selected_sch.none()
+    selected_sch = selected_sch.select_related('staff', 'store')
+
+    formset = PositionSelectFormSet(
+        request.POST if request.method == 'POST' else None,
+        queryset=selected_sch,
+    )
+    # Скрытые ID также ограничены разрешёнными сменами выбранной даты.
+    for form in formset:
+        form.fields['id'].queryset = selected_sch
 
     if request.method == 'POST':
-        formset = PositionSelectFormSet(request.POST, queryset=today_sch)
-        if formset.is_valid():
-            formset.save()
+        if date_is_valid and formset.is_valid():
+            changed = formset.save()
+            ImplEvents.objects.create(
+                event_type='Position_Select',
+                event_message=f'Роли сотрудников за {selected_date:%d.%m.%Y} сохранены. '
+                              f'Изменено записей: {len(changed)}.',
+                status='Успешно',
+            )
             return redirect('sales')
-    else:
-        formset = PositionSelectFormSet(queryset=today_sch)
 
     return render(request, 'tph_system/sales/position_select.html', {
+        'title': 'Роли сотрудников',
         'formset': formset,
+        'date_filter': date_filter,
+        'date_filter_query': urllib.parse.urlencode(date_filter.data) if date_filter else '',
+        'can_select_date': can_select_date,
         'store': store_staff_working_obj,
-        'date': datetime.now().date(),
+        'date': selected_date,
         'inform_store_view_flag': inform_store_view_flag
     })
 

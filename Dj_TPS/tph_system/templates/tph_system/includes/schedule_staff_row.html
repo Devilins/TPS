@@ -1,0 +1,5 @@
+<div class="schedule-staff-row">
+    <span class="schedule-role-badge schedule-role-badge--{{ role_variant }}" title="{{ role }}" aria-label="{{ role }}">{{ role_short }}</span>
+    <span class="schedule-staff-name">{{ shift.staff }}</span>
+    {% if shift.work_time %}<span class="schedule-staff-time">{{ shift.work_time }}</span>{% endif %}
+</div>
