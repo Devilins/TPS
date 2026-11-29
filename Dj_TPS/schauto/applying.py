@@ -33,11 +33,12 @@ from . import sheetwrite
 from .availability import day_availability
 from .gsheet import SheetError
 from .importer import sync_team
-from .models import Assignment, PhotoOrder, PlanRun
+from .models import Assignment, ManualScheduleSync, PhotoOrder, PlanRun
 from .parsers import PEOPLE_SEPARATOR
 from .planner import PlannerConfig, find_problems
 from .planning import fixed_parts, order_parts, route_minutes
 from .sheetwrite import REVERT_OK_STATUSES, RevertItem, SheetItem
+from .schedule_sync import collect_manual, refresh_orders, sync_manual
 
 SCHEDULE_POSITION = 'Выездной фотограф'
 
@@ -148,7 +149,7 @@ def _window_shortfall(avail, start: int, end: int) -> int:
     return min(max(0, w0 - start) + max(0, end - w1) for w0, w1 in avail.windows)
 
 
-def validate_plan(run: PlanRun) -> Validation:
+def validate_plan(run: PlanRun, *, allow_empty: bool = False) -> Validation:
     """Проверка по текущему состоянию базы (не по снимку на момент расчёта): график и заказы могли измениться"""
     result = Validation()
     confirmed = run.confirmed or {}
@@ -156,7 +157,10 @@ def validate_plan(run: PlanRun) -> Validation:
     pending = [a for a in assignments if not a.is_done]
     result.checked = len(pending)
     if not pending:
-        result.errors.append('Нечего применять: все части уже вписаны в таблицу')
+        manual_only = not assignments and PhotoOrder.objects.filter(
+            date__range=(run.date_from, run.date_to), venue__is_active=True, status=PhotoOrder.STATUS_ASSIGNED).exists()
+        if not allow_empty and not manual_only:
+            result.errors.append('Нечего применять: все части уже вписаны в таблицу')
         return result
 
     cfg = _config(run)
@@ -347,7 +351,13 @@ def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> 
     if not run.editable:
         return ApplyResult(False, 'locked', 'Расчёт уже применён или применяется прямо сейчас')
 
-    check = validate_plan(run)
+    try:
+        refresh_orders(run, client=client)
+    except SheetError as e:
+        _log('Системная ошибка', 'Нет', f'Распределение №{run.pk}: {e}')
+        return ApplyResult(False, 'sheets_access', str(e), errors=[str(e)])
+    manual = collect_manual(run, _config(run))
+    check = validate_plan(run, allow_empty=bool(manual.entries or manual.skipped))
     if not check.ok:
         parts = []
         if check.blocking_count:
@@ -360,7 +370,7 @@ def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> 
                                         f'без подтверждения {len(check.unconfirmed)}')
         return ApplyResult(False, 'validation', msg, validation=check, errors=check.errors)
     overrides = _overrides(run, check)
-    override_notes = [f'Подтверждено вручную ({o["by"] or "кем-то"}, {o["at"]}): {o["text"]}' for o in overrides]
+    override_notes = manual.notes + [f'Подтверждено вручную ({o["by"] or "кем-то"}, {o["at"]}): {o["text"]}' for o in overrides]
 
     pending = [a for a in run.assignments.select_related('order__venue__store', 'staff') if not a.is_done]
     items, by_order = _sheet_items(pending)
@@ -390,9 +400,11 @@ def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> 
             elif group[0].order.brand == 'JJ' and not _retoucher_value(group):
                 notes.append(f'{group[0].order}: фотограф сам не обрабатывает фото - ретушёр не будет указан (нужен отдельный)')
         text = f'Все проверки успешны: можно применять ({len(items)} заказов, {len(pending)} частей)'
+        text += f'; ручных назначений для графика: {len(manual.entries)}, пропущено: {manual.skipped}'
         text += f'; с подтверждёнными вручную проблемами: {len(overrides)}.' if overrides else '.'
         return ApplyResult(True, 'checked', text, validation=check, notes=notes,
-                           counts={'orders': len(items), 'parts': len(pending), 'confirmed': len(overrides)})
+                           counts={'orders': len(items), 'parts': len(pending), 'confirmed': len(overrides),
+                                   'manual': len(manual.entries), 'manual_skipped': manual.skipped})
 
     # защита от двойного нажатия
     if PlanRun.objects.filter(pk=run.pk, status__in=(PlanRun.STATUS_DRAFT, PlanRun.STATUS_PARTIAL)).update(
@@ -402,7 +414,7 @@ def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> 
     notes = override_notes + [w for ws in check.row_warnings.values() for w in ws]
     try:
         sheet_results = sheetwrite.commit(prepared)
-        counts = _record_and_write_schedule(run, pending, by_order, sheet_results, user, notes)
+        counts = _record_and_write_schedule(run, pending, by_order, sheet_results, user, notes, manual)
     except Exception as e:  # непредвиденный сбой: не оставляем расчёт «применяется»
         _finish(run, user, error=repr(e))
         _log('Системная ошибка', 'Нет', f'Применение распределения №{run.pk} прервано сбоем: {e!r}')
@@ -413,6 +425,7 @@ def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> 
     if status == PlanRun.STATUS_APPLIED:
         text = (f'Все проверки успешны, фотографы проставлены в график работы и в Google-таблицы: заказов в таблицах {counts["sheet"]}, '
                 f'смен в графике {counts["schedule"]}'
+                + f'; ручных назначений обработано {counts["manual"]}, по ним создано смен {counts["manual_schedule"]}, пропущено {counts["manual_skipped"]}'
                 + (f' (центров без фототочки в ERP, где график не нужен: {counts["no_store"]})' if counts['no_store'] else '')
                 + (f'; в «Ретушер» вписан сам фотограф: {counts["retoucher"]}' if counts['retoucher'] else '')
                 + (f'; применено с подтверждёнными вручную проблемами: {len(overrides)}' if overrides else '') + '.')
@@ -427,7 +440,7 @@ def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> 
 
 
 @atomic
-def _record_and_write_schedule(run, pending, by_order, sheet_results, user, notes) -> dict:
+def _record_and_write_schedule(run, pending, by_order, sheet_results, user, notes, manual) -> dict:
     """Фиксирует итоги записи в таблицы, обновляет заказы и пишет график для вписанных заказов"""
     counts = {'sheet': 0, 'schedule': 0, 'no_store': 0, 'retoucher': 0, 'errors': []}
     ok_orders = set()
@@ -477,10 +490,19 @@ def _record_and_write_schedule(run, pending, by_order, sheet_results, user, note
     # график: смена на точке центра, у времени работы - начало первого заказа фотографа в этот день на этой точке
     first_start: dict[tuple, int] = {}
     for a in run.assignments.select_related('order__venue__store').filter(staff__isnull=False):
+        if a.order_id not in ok_orders and not a.is_done:
+            continue
         store = a.order.venue.store
         if store is not None:
             key = (a.staff_id, a.date, store.pk)
             first_start[key] = min(first_start.get(key, a.start_min), a.start_min)
+    for order, staff, start in manual.entries:
+        if order.venue.store_id:
+            key = (staff.pk, order.date, order.venue.store_id)
+            first_start[key] = min(first_start.get(key, start), start)
+    counts.update(sync_manual(run, manual, first_start, notes))
+    counts['schedule'] += counts['manual_schedule']
+    counts['notes'] = notes
     needed = {(a.staff_id, a.date, a.order.venue.store_id) for a in pending if a.order_id in ok_orders and a.order.venue.store_id}
     existing: dict[tuple, Schedule] = {}
     if needed:           # смены, которые уже есть, - одним запросом, а не по запросу на каждую
@@ -530,6 +552,7 @@ def _finish(run: PlanRun, user, counts: dict | None = None, error: str = '', ove
     if counts:
         entry.update({'sheet': counts['sheet'], 'schedule': counts['schedule'], 'no_store': counts['no_store'],
                       'retoucher': counts['retoucher'], 'errors': counts['errors'][:10]})
+        entry.update({key: counts[key] for key in ('manual', 'manual_schedule', 'manual_skipped', 'notes')})
     if overrides:
         entry['confirmed'] = overrides[:30]       # что и кто подтвердил вручную при этом применении
     PlanRun.objects.filter(pk=run.pk).update(
@@ -575,6 +598,7 @@ class _ShiftChecks:
     used_elsewhere: set     # id смен, на которые ссылаются другие расчёты
     sales: set              # (точка, дата, сотрудник), у которых есть продажи (как админ или фотограф)
     salary: set             # (точка, дата, сотрудник) с рассчитанной зарплатой
+    manual: set             # смены, используемые перенесёнными ручными назначениями
 
 
 def _shift_checks(run: PlanRun, assignments: list[Assignment], rows: list[Schedule]) -> _ShiftChecks:
@@ -594,11 +618,14 @@ def _shift_checks(run: PlanRun, assignments: list[Assignment], rows: list[Schedu
     salary = set(Salary.objects.filter(store_id__in=stores, date__in=dates, staff_id__in=staff).values_list('store_id', 'date', 'staff_id'))
     used_elsewhere = set(Assignment.objects.filter(schedule_id__in=[r.pk for r in rows]).exclude(plan=run)
                          .values_list('schedule_id', flat=True))
-    return _ShiftChecks(first_start, by_schedule, used_elsewhere, sales, salary)
+    manual = set(ManualScheduleSync.objects.filter(schedule_id__in=[r.pk for r in rows]).values_list('schedule_id', flat=True))
+    return _ShiftChecks(first_start, by_schedule, used_elsewhere, sales, salary, manual)
 
 
 def _schedule_block_reason(row: Schedule, checks: _ShiftChecks, reverted_ids: set[int]) -> str:
     """Почему смену, созданную применением, нельзя удалить (пустая строка - можно)"""
+    if row.pk in checks.manual:
+        return 'смена нужна для назначения, уже указанного в таблице вручную'
     if row.position != SCHEDULE_POSITION:
         return f'роль в смене изменена на «{row.position}»'
     expected = checks.first_start.get((row.staff_id, row.date, row.store_id))

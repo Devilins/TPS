@@ -175,7 +175,7 @@
                         <button type="submit" name="action" value="save" class="btn btn-sm btn-outline-primary">Сохранить изменения</button>
                         <button type="submit" name="action" value="check" class="btn btn-sm btn-outline-secondary">Проверить</button>
                         <button type="submit" name="action" value="apply" class="btn btn-sm btn-success"
-                                onclick="return confirm('Применить распределение?\n\nПроверки будут выполнены, после чего фотографы будут вписаны в Google-таблицы и в график работы.');">Применить распределение</button>
+                                onclick="return confirm('Применить распределение?\n\nЗаказы будут перечитаны из Google-таблиц. После проверок предложенные и уже назначенные вручную фотографы будут проставлены в график работы.');">Применить распределение</button>
                     </div>
                     {% endif %}
                 </div>
@@ -259,7 +259,9 @@
 
     {% if fixed_rows %}
     <div class="card shadow mb-3" style="width: 100%;">
-        <div class="card-header"><b>Уже назначено вручную в таблицах (учтено как занятость)</b></div>
+        <div class="card-header"><b>Уже назначено вручную в таблицах (на момент расчёта)</b>
+            <div class="small text-muted">Перед применением таблицы перечитываются. Ручные назначения также переносятся в график CRM; при откате эти смены сохраняются.</div>
+        </div>
         <div class="table-responsive" style="max-height: 40vh; overflow-y: auto;">
             <table class="table table-sm table-bordered align-middle mb-0">
                 <thead><tr><th>Дата</th><th>Время</th><th>Центр</th><th>Фотограф</th></tr></thead>
@@ -270,6 +272,17 @@
                 </tbody>
             </table>
         </div>
+    </div>
+    {% endif %}
+
+    {% if manual_syncs %}
+    <div class="card shadow mb-3" style="width: 100%;">
+        <div class="card-header"><b>Перенос ручных назначений в график CRM</b></div>
+        <div class="table-responsive"><table class="table table-sm table-bordered align-middle mb-0">
+            <thead><tr><th>Дата</th><th>Центр</th><th>Фотограф</th><th>Результат</th></tr></thead>
+            <tbody>{% for s in manual_syncs %}<tr><td>{{ s.order.date|date:"d.m.Y" }}</td><td>{{ s.order.venue }}</td><td>{{ s.staff }}</td>
+                <td>{% if s.status == 'no_store' %}Нет фототочки — график не нужен{% elif s.schedule %}{% if s.status == 'created' %}Смена создана{% else %}Смена уже была{% endif %}; сохраняется при откате{% else %}Смена удалена из CRM{% endif %}</td></tr>{% endfor %}</tbody>
+        </table></div>
     </div>
     {% endif %}
 
@@ -284,6 +297,8 @@
                 {% else %}применение - в таблицы вписано заказов {{ e.sheet }}{% if e.retoucher %} (в «Ретушер» - {{ e.retoucher }}){% endif %}, смен в графике создано {{ e.schedule }}{% if e.errors %}; не удалось: {{ e.errors|join:"; " }}{% endif %}{% endif %}
                 {% if e.confirmed %}<div class="text-warning-emphasis">Применено с подтверждёнными вручную проблемами ({{ e.confirmed|length }}):
                     <ul class="mb-0 ps-3">{% for c in e.confirmed %}<li>{{ c.text }}{% if c.by %} - подтвердил {{ c.by }}{% if c.at %}, {{ c.at }}{% endif %}{% endif %}</li>{% endfor %}</ul></div>{% endif %}
+                {% if e.manual or e.manual_skipped %}<div>Ручных назначений обработано {{ e.manual }}, по ним создано смен {{ e.manual_schedule }}, пропущено {{ e.manual_skipped }}.</div>{% endif %}
+                {% if e.notes %}<details><summary>Замечания ({{ e.notes|length }})</summary><ul class="mb-0 ps-3">{% for note in e.notes %}<li>{{ note }}</li>{% endfor %}</ul></details>{% endif %}
             </li>
             {% endfor %}
         </ul>

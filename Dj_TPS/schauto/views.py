@@ -485,6 +485,7 @@ def plan_detail(request, pk):
         'page_obj': page_obj, 'paginator': paginator, 'base_qs': params.urlencode(), 'count': len(shown),
         'staff_filter': staff_id, 'staff_options': [(r['staff'].pk, str(r['staff'])) for r in load_rows],
         'fixed_rows': [{**f, 'date': date.fromisoformat(f['date'])} for f in run.fixed],
+        'manual_syncs': run.manual_syncs.select_related('order__venue', 'staff', 'schedule'),
         'check': check, 'can_edit': can_edit, 'staff_choices': list(allowed_staff()) if can_edit else [],
         'can_rollback': request.user.has_perm('schauto.run_planning') and run.rollbackable,
         'can_delete': request.user.has_perm('schauto.run_planning') and run.deletable,

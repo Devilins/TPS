@@ -1,0 +1,296 @@
+ВЫКЛАДКА CRM ЧЕРЕЗ GIT И GITHUB ACTIONS
+
+Внедрение проходит в два этапа. Сначала запустите серверный скрипт по SSH
+и проверьте результат. Затем подключите к тому же скрипту кнопку Deploy
+в GitHub Actions. При обычном обновлении достаточно сделать коммит,
+отправить его на GitHub и нажать кнопку в удобное время.
+
+В инструкции master используется как ветка выкладки, поскольку origin/HEAD
+указывает на неё. Путь /home/devilins/TPS/Dj_TPS взят из CLAUDE.md.
+Имя Compose-проекта dj_tps подтвердите на сервере. Команды предполагают,
+что серверная конфигурация соответствует локальной после сверки.
+
+
+1. ЗАФИКСИРОВАТЬ СОСТОЯНИЕ РАБОЧЕГО СЕРВЕРА
+
+На сервере под devilins выполните:
+
+    cd /home/devilins/TPS/Dj_TPS
+
+    docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' tps_system
+    docker inspect -f '{{range .Mounts}}{{println .Type .Source "->" .Destination}}{{end}}' \
+      tps_system tps_postgres tps_nginx
+
+    docker compose ps
+    git rev-parse --show-toplevel
+
+Если последняя команда сообщает, что каталог вне Git-репозитория, это
+соответствует текущей документации проекта. Сохраните копию серверного
+дерева с .env, Compose-конфигурацией и сертификатами в закрытом каталоге.
+Отдельно проверьте свежий дамп PostgreSQL и резервную копию тома media.
+В проекте уже есть ночной дамп БД. Перед первой выкладкой проверьте, что
+из копии можно восстановиться.
+
+Сравните серверные исходники со свежим клоном GitHub. Проверьте Python-код,
+миграции, шаблоны, Compose и конфигурацию Nginx. Нужные серверные правки
+перенесите в Git. Особое внимание уделите миграциям, которые могли
+появиться на сервере при запуске makemigrations. Сверьте файлы с выводом
+showmigrations на сервере перед запуском новой версии на той же БД.
+
+Описание сервера и cron: CLAUDE.md, раздел 8.
+https://docs.docker.com/compose/how-tos/project-name/
+https://docs.djangoproject.com/en/5.2/topics/migrations/
+
+
+2. ПОДГОТОВИТЬ РЕПОЗИТОРИЙ К СБОРКЕ НА СЕРВЕРЕ
+
+1) Добавьте исключения для Git и Docker. В .gitignore добавьте
+   __pycache__/, *.py[cod], .DS_Store и /Dj_TPS/django_errors.log.
+   Уже отслеживаемые файлы и добавленные в индекс __pycache__ уберите
+   из индекса, сохранив локальные копии. В Dj_TPS/.dockerignore исключите
+   .env, резервные копии, журналы, кэш Python, docker/certbot/ и файлы
+   секретов, обнаруженные при сверке. Для Nginx есть отдельный контекст
+   сборки Dj_TPS/docker/nginx/, поэтому исключите его журналы отдельным
+   .dockerignore. Если приложению нужен файл учётных данных Google,
+   подключите его в использующие интеграцию контейнеры отдельным
+   монтированием только для чтения.
+
+2) Вынесите collectstatic и migrate в скрипт выкладки. Уберите
+   RUN … collectstatic из Dj_TPS/Dockerfile. Настройки Django читают
+   переменные окружения, а Compose передаёт .env при запуске контейнера.
+   Собирайте статику одноразовым контейнером с нужным окружением и общим
+   томом. В команде tps в Dj_TPS/docker-compose.yml оставьте текущий запуск
+   приложения, убрав makemigrations, migrate и collectstatic.
+
+3) Создавайте миграции локально и коммитьте их вместе с изменениями
+   моделей. Перед отправкой выполните из Dj_TPS:
+
+       poetry run python manage.py makemigrations --check --dry-run
+       docker compose build tps tps_celery_worker
+
+https://docs.docker.com/build/concepts/context/#dockerignore-files
+https://docs.djangoproject.com/en/5.2/topics/migrations/
+
+
+3. ПОДКЛЮЧИТЬ СЕРВЕРНУЮ КОПИЮ К GITHUB
+
+Для приватного репозитория создайте на сервере отдельный SSH-ключ и
+добавьте его публичную часть в Settings → Deploy keys на GitHub.
+Достаточно доступа на чтение. Этот ключ нужен для направления
+сервер → GitHub.
+
+Сохраните существующий путь /home/devilins/TPS. На него завязаны
+cron-скрипты, а Compose использует относительные пути к сертификатам
+и журналам. Если в /home/devilins/TPS ещё нет .git, после сравнения
+и резервного копирования клонируйте репозиторий рядом без распаковки
+исходников, затем перенесите только .git:
+
+    git clone --no-checkout '<SSH-адрес репозитория>' /home/devilins/TPS-git-bootstrap
+
+    # BASE_SHA — коммит, с которым вы сверили текущие серверные исходники.
+    BASE_SHA='<sha сверенного коммита>'
+
+    test ! -e /home/devilins/TPS/.git &&
+      mv /home/devilins/TPS-git-bootstrap/.git /home/devilins/TPS/.git &&
+      git -C /home/devilins/TPS reset --mixed "$BASE_SHA"
+
+    git -C /home/devilins/TPS status --short
+
+reset --mixed обновляет указатель Git и индекс, сохраняя файлы рабочего
+каталога. Разберите оставшиеся отличия вручную. К запуску скрипта
+отслеживаемые файлы должны соответствовать сверенной версии, а серверные
+.env, сертификаты и другие рабочие файлы должны быть на своих местах.
+Если django_errors.log числится в исходном коммите, сохраните его перед
+первой сменой версии и убедитесь, что после перехода он по-прежнему
+существует как обычный файл.
+
+https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys
+
+
+4. УСТАНОВИТЬ И ПРОВЕРИТЬ СКРИПТ ВЫКЛАДКИ
+
+Сохраните следующий блок как /home/devilins/bin/deploy-tps и выполните
+chmod 750 /home/devilins/bin/deploy-tps. Если имя Compose-проекта
+отличается, замените dj_tps. Перед первой выкладкой проверьте, что
+/users/login/ возвращает HTTP 200 через локальный Nginx с доменом CRM.
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+repo=/home/devilins/TPS
+sha=${SSH_ORIGINAL_COMMAND:-${1:-}}
+
+if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Передайте полный SHA коммита." >&2
+  exit 1
+fi
+
+exec 9>/home/devilins/.tps-deploy.lock
+flock -n 9 || { echo "Уже идёт выкладка." >&2; exit 1; }
+
+cd "$repo"
+if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
+  echo "В серверной копии есть изменения отслеживаемых файлов." >&2
+  exit 1
+fi
+
+git fetch origin master
+if [[ $sha != "$(git rev-parse FETCH_HEAD)" ]]; then
+  echo "Коммит отличается от текущей вершины origin/master." >&2
+  exit 1
+fi
+
+printf 'Текущий коммит %s\nНовый коммит %s\n' "$(git rev-parse HEAD)" "$sha"
+git switch --detach "$sha"
+
+cd "$repo/Dj_TPS"
+compose=(docker compose -p dj_tps)
+
+"${compose[@]}" config --quiet
+"${compose[@]}" build tps tps_celery_worker
+
+# Окно обновления начинается после успешной сборки.
+"${compose[@]}" stop -t 120 tps_celery_worker tps
+
+backup_dir=/home/devilins/tps-deploy-backups
+install -d -m 700 "$backup_dir"
+dump=$(mktemp "$backup_dir/pre-deploy.XXXXXXXX")
+"${compose[@]}" exec -T tps_postgres \
+  sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$dump"
+"${compose[@]}" exec -T tps_postgres pg_restore --list < "$dump" > /dev/null
+printf 'Дамп перед миграциями %s\n' "$dump"
+
+"${compose[@]}" run --rm --no-deps tps \
+  poetry run python manage.py migrate --noinput
+"${compose[@]}" run --rm --no-deps tps \
+  poetry run python manage.py collectstatic --noinput
+
+"${compose[@]}" up -d --no-deps --no-build tps
+"${compose[@]}" exec -T nginx nginx -t
+"${compose[@]}" exec -T nginx nginx -s reload
+
+for attempt in {1..30}; do
+  status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    --max-time 3 --resolve takephoto-erp.ru:443:127.0.0.1 \
+    https://takephoto-erp.ru/users/login/ || true)
+
+  if [[ $status == 200 ]]; then
+    "${compose[@]}" up -d --no-deps --no-build tps_celery_worker
+    "${compose[@]}" ps
+    exit 0
+  fi
+
+  sleep 2
+done
+
+"${compose[@]}" logs --tail=80 tps nginx
+echo "Страница входа не вернула HTTP 200." >&2
+exit 1
+
+Конец скрипта.
+
+Скрипт обновляет Django и Celery. PostgreSQL, Redis и Certbot продолжают
+работать. Nginx перечитывает конфигурацию после пересоздания tps, чтобы
+заново разрешить его адрес. На время миграций и запуска приложения будет
+перерыв в работе CRM. Первый запуск запланируйте вне времени cron-задач
+и активной обработки Celery. pg_restore --list проверяет, что каталог
+архива читается. Восстановление проверьте отдельно в тестовой БД.
+
+На сервере:
+
+    cd /home/devilins/TPS
+    git fetch origin master
+    /home/devilins/bin/deploy-tps "$(git rev-parse FETCH_HEAD)"
+
+    cd Dj_TPS
+    docker compose -p dj_tps logs --tail=80 tps tps_celery_worker
+
+После запуска войдите в CRM, откройте страницу со статикой и существующий
+загруженный файл, выполните одну штатную задачу через Celery. Этот скрипт
+предполагает отдельную выкладку изменений Nginx, PostgreSQL и Redis.
+
+https://docs.docker.com/reference/cli/docker/compose/up/
+
+
+5. ДОБАВИТЬ КНОПКУ DEPLOY В GITHUB
+
+Создайте вторую пару SSH-ключей для направления GitHub Actions → сервер.
+В ~devilins/.ssh/authorized_keys добавьте её публичный ключ с ограничением
+на запуск скрипта:
+
+    restrict,command="/home/devilins/bin/deploy-tps" ssh-ed25519 AAAA... github-actions-tps
+
+Создайте GitHub Environment production и разрешите выкладку из master,
+если настройки репозитория поддерживают ограничение веток. Добавьте
+секреты DEPLOY_HOST, DEPLOY_SSH_KEY и DEPLOY_KNOWN_HOSTS. Последний должен
+содержать запись known_hosts с ключом сервера, сверенным по уже доверенному
+SSH-подключению. Пример использует SSH-порт 22.
+
+Добавьте в master файл .github/workflows/deploy.yml со следующим содержимым:
+
+name: Deploy CRM
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tps-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      DEPLOY_SHA: ${{ github.sha }}
+    steps:
+      - name: Deploy over SSH
+        shell: bash
+        run: |
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -r "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh -T -i "$ssh_dir/key" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            "devilins@$DEPLOY_HOST" "$DEPLOY_SHA"
+
+Конец файла workflow.
+
+После появления файла в основной ветке откройте Actions → Deploy CRM →
+Run workflow, выберите master и запустите. Если после запуска workflow
+в master попадёт новый коммит, скрипт отклонит устаревшую выкладку.
+В таком случае запустите workflow заново для актуальной версии.
+
+https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions
+https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow
+https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+
+
+6. ОПРЕДЕЛИТЬ ПОРЯДОК ОТКАТА
+
+Для ошибки в коде при совместимой схеме БД сделайте git revert
+проблемного коммита в master и повторите Deploy. Если ошибка связана
+с миграцией, сначала проверьте showmigrations и выясните, какие изменения
+уже применились. Восстановление дампа заменяет данные состоянием на
+момент его создания, поэтому решение зависит от того, успели ли
+пользователи записать новые данные. При сбое после остановки сервисов
+скрипт завершится с ошибкой и оставит восстановление оператору.
+Пройдите этот сценарий на тестовой копии перед первой рабочей выкладкой.
+
+Команды подготовлены по локальному репозиторию. Фактическое состояние
+сервера, имя Compose-проекта и процедуру восстановления подтвердите
+на первом этапе.
+
+https://docs.djangoproject.com/en/5.2/topics/migrations/#reversing-migrations

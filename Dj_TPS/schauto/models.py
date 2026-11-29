@@ -305,6 +305,23 @@ class PlanRun(models.Model):
         return f'Распределение {self.date_from:%d.%m.%Y}-{self.date_to:%d.%m.%Y} от {self.created_at:%d.%m.%Y %H:%M}'
 
 
+class ManualScheduleSync(models.Model):
+    """Перенос уже назначенного заказа в CRM. Сохраняется при откате распределения."""
+
+    plan = models.ForeignKey(PlanRun, on_delete=models.CASCADE, related_name='manual_syncs', verbose_name='Расчёт')
+    order = models.ForeignKey(PhotoOrder, on_delete=models.PROTECT, related_name='+', verbose_name='Заказ')
+    staff = models.ForeignKey(Staff, on_delete=models.PROTECT, related_name='+', verbose_name='Фотограф')
+    schedule = models.ForeignKey('tph_system.Schedule', on_delete=models.SET_NULL, null=True, blank=True,
+                                 related_name='+', verbose_name='Смена')
+    start_min = models.PositiveSmallIntegerField(verbose_name='Начало заказа, мин')
+    status = models.CharField(max_length=10, verbose_name='Результат переноса')
+
+    class Meta:
+        verbose_name = 'Перенос ручного назначения в график'
+        verbose_name_plural = 'Переносы ручных назначений в график'
+        constraints = [models.UniqueConstraint(fields=['plan', 'order', 'staff'], name='uniq_manual_schedule_sync')]
+
+
 class Assignment(models.Model):
     """Часть заказа в расчёте: кому отдана (или `staff` пусто - нераспределена) и почему"""
 

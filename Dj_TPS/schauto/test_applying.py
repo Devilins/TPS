@@ -63,6 +63,10 @@ class FindConflictsTests(TestCase):
 class ApplyBase(PlanningBase):
     def setUp(self):
         super().setUp()
+        # Эти тесты изолируют применение от загрузки; настоящее перечитывание проверяет EndToEndTests.
+        refresh = mock.patch('schauto.applying.refresh_orders')
+        refresh.start()
+        self.addCleanup(refresh.stop)
         self.store = Store.objects.create(name='Центр А', short_name='LLA', store_status='Действующая')
         Venue.objects.filter(pk=self.a.pk).update(store=self.store)
 
@@ -71,6 +75,7 @@ class ApplyBase(PlanningBase):
         calls = []
         self.revert_calls = []
         self.retoucher_values = {}
+        mock.patch('schauto.applying.refresh_orders').start()
 
         class FakePrepared:
             def __init__(self, items, results):
@@ -1350,7 +1355,7 @@ class EndToEndTests(TestCase):
         run = run_plan(self.user, self.day, self.day)
         self.ll.rows[2][9] = 'Лена Новая'                                              # руками вписали после расчёта
         result = apply_plan(run, self.user, client=self.client_)
-        self.assertEqual((result.ok, result.stage), (False, 'sheets_check'))
+        self.assertEqual((result.ok, result.stage), (False, 'validation'))
         self.assertEqual(self.ll.updates, [])                                          # в таблицах ничего не изменено
         self.assertEqual(self.jj.updates, [])
         self.assertEqual(Schedule.objects.count(), 0)
