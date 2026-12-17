@@ -30,6 +30,7 @@ from django.utils import timezone
 from tph_system.models import ImplEvents, Salary, Sales, Schedule, Staff, WorkVacSchedule
 
 from . import sheetwrite
+from .confirmations import photographer_signature
 from .availability import day_availability
 from .gsheet import SheetError
 from .importer import sync_team
@@ -74,9 +75,11 @@ def save_edits(run: PlanRun, changes: dict[int, int | None]) -> int:
         changes_text.append(f'{a.date:%d.%m} {a.time_display} {a.order.venue}: {a.staff or "не назначен"} -> '
                             f'{allowed[new] if new else "не назначен"}')
         a.staff_id = new
+        a.staff_confirmed = new is not None
+        a.staff_confirmation_signature = photographer_signature(a) if new is not None else ''
         changed.append(a)
     if changed:
-        Assignment.objects.bulk_update(changed, ['staff'])
+        Assignment.objects.bulk_update(changed, ['staff', 'staff_confirmed', 'staff_confirmation_signature'])
         ImplEvents.objects.create(
             event_type='Schauto_Plan_Edit', status='Успешно', solved='Да',
             event_message=f'Правка распределения №{run.pk}: изменено исполнителей {len(changed)}. {"; ".join(changes_text[:15])}'[:900])
@@ -156,7 +159,8 @@ def validate_plan(run: PlanRun) -> Validation:
     pending = [a for a in assignments if not a.is_done]
     result.checked = len(pending)
     if not pending:
-        result.errors.append('Нечего применять: все части уже вписаны в таблицу')
+        if not assignments and not run.fixed:
+            result.errors.append('В расчёте нет заказов для применения')
         return result
 
     cfg = _config(run)
@@ -344,6 +348,9 @@ def _log(status: str, solved: str, text: str):
 
 def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> ApplyResult:
     """Проверяет и (если only_check=False) применяет распределение. Подробности - в докстринге модуля."""
+    if run.status == PlanRun.STATUS_APPLIED or (run.editable and not any(
+            not a.is_done for a in run.assignments.all())):
+        return _apply_schedule_only(run, user, only_check=only_check)
     if not run.editable:
         return ApplyResult(False, 'locked', 'Расчёт уже применён или применяется прямо сейчас')
 
@@ -430,7 +437,6 @@ def apply_plan(run: PlanRun, user, *, client=None, only_check: bool = False) -> 
 def _record_and_write_schedule(run, pending, by_order, sheet_results, user, notes) -> dict:
     """Фиксирует итоги записи в таблицы, обновляет заказы и пишет график для вписанных заказов"""
     counts = {'sheet': 0, 'schedule': 0, 'no_store': 0, 'retoucher': 0, 'errors': []}
-    ok_orders = set()
     to_save: list[tuple[PhotoOrder, list[str]]] = []
     teams: dict[int, list[int]] = {}      # заказ, который снимают несколько фотографов -> все они
     for order_id, group in by_order.items():
@@ -440,7 +446,6 @@ def _record_and_write_schedule(run, pending, by_order, sheet_results, user, note
             if result.status == sheetwrite.WRITTEN:
                 a.sheet_before, a.sheet_after = result.before, result.after   # по ним откат вернёт ячейку точно
         if result.ok:
-            ok_orders.add(order_id)
             counts['sheet'] += result.status == sheetwrite.WRITTEN
             order = group[0].order
             order.status = PhotoOrder.STATUS_ASSIGNED
@@ -474,44 +479,94 @@ def _record_and_write_schedule(run, pending, by_order, sheet_results, user, note
     _bulk_save(to_save)
     sync_team(teams)
 
-    # график: смена на точке центра, у времени работы - начало первого заказа фотографа в этот день на этой точке
+    Assignment.objects.bulk_update(pending, ['sheet_status', 'sheet_detail', 'sheet_before', 'sheet_after', 'ret_status', 'ret_before',
+                                             'ret_after'])
+    schedule_counts = _sync_schedule(run, notes)
+    counts.update(schedule_counts)
+    return counts
+
+
+def _schedule_targets(run):
+    """Вписанные части и актуальные назначения из таблиц, учтённые этим расчётом."""
+    assignments = list(run.assignments.filter(sheet_status__in=('written', 'already'), staff__isnull=False)
+                       .select_related('order__venue__store', 'staff'))
     first_start: dict[tuple, int] = {}
-    for a in run.assignments.select_related('order__venue__store').filter(staff__isnull=False):
-        store = a.order.venue.store
-        if store is not None:
-            key = (a.staff_id, a.date, store.pk)
+    for a in assignments:
+        if a.order.venue.store_id:
+            key = (a.staff_id, a.date, a.order.venue.store_id)
             first_start[key] = min(first_start.get(key, a.start_min), a.start_min)
-    needed = {(a.staff_id, a.date, a.order.venue.store_id) for a in pending if a.order_id in ok_orders and a.order.venue.store_id}
+    # Повторно читаем заказы: снимок fixed мог устареть после нового импорта.
+    wanted = {(f['order_id'], f['staff_id']) for f in run.fixed}
+    fixed, _ = fixed_parts(run.date_from, run.date_to, list({sid for _, sid in wanted})) if wanted else ([], 0)
+    orders = PhotoOrder.objects.select_related('venue').in_bulk({p.order_id for _, p in fixed})
+    for sid, part in fixed:
+        if (part.order_id, sid) in wanted and orders[part.order_id].venue.store_id:
+            key = (sid, part.date, orders[part.order_id].venue.store_id)
+            first_start[key] = min(first_start.get(key, part.start), part.start)
+    return assignments, first_start
+
+
+def _existing_shifts(needed):
     existing: dict[tuple, Schedule] = {}
-    if needed:           # смены, которые уже есть, - одним запросом, а не по запросу на каждую
+    if needed:
         for row in Schedule.objects.filter(staff_id__in={k[0] for k in needed}, date__in={k[1] for k in needed},
                                            store_id__in={k[2] for k in needed}):
             existing[(row.staff_id, row.date, row.store_id)] = row
-    cache: dict[tuple, tuple] = {}
-    for a in pending:
-        if a.order_id not in ok_orders:
-            continue
-        store = a.order.venue.store
-        if store is None:
+    return existing
+
+
+@atomic
+def _sync_schedule(run, notes):
+    assignments, first_start = _schedule_targets(run)
+    existing = _existing_shifts(first_start)
+    created_keys = set()
+    for key, start in first_start.items():
+        row = existing.get(key)
+        if row is None:
+            row, created = Schedule.objects.get_or_create(
+                staff_id=key[0], date=key[1], store_id=key[2],
+                defaults={'position': SCHEDULE_POSITION, 'work_time': _hm(start)})
+            existing[key] = row
+            if created:
+                created_keys.add(key)
+        if row.position != SCHEDULE_POSITION:
+            notes.append(f'{row.staff} {row.date:%d.%m}: в графике уже есть смена с ролью «{row.position}» — оставлена как есть')
+    no_store = 0
+    for a in assignments:
+        if not a.order.venue.store_id:
             a.schedule_status = 'no_store'
-            counts['no_store'] += 1
+            no_store += 1
             continue
-        key = (a.staff_id, a.date, store.pk)
-        if key not in cache:
-            row, created = existing.get(key), False
-            if row is None:         # get_or_create: если смену успели создать параллельно, берём её, а не падаем на уникальности
-                row, created = Schedule.objects.get_or_create(
-                    staff_id=a.staff_id, date=a.date, store=store,
-                    defaults={'position': SCHEDULE_POSITION, 'work_time': _hm(first_start[key])})
-            cache[key] = (row, created)
-            counts['schedule'] += created
-            if not created and row.position != SCHEDULE_POSITION:
-                notes.append(f'{a.staff} {a.date:%d.%m}: в графике на точке «{store.name}» уже есть смена с ролью «{row.position}» - оставлена как есть')
-        row, created = cache[key]
-        a.schedule, a.schedule_status = row, 'created' if created else 'exists'
-    Assignment.objects.bulk_update(pending, ['sheet_status', 'sheet_detail', 'sheet_before', 'sheet_after', 'ret_status', 'ret_before',
-                                             'ret_after', 'schedule', 'schedule_status'])
-    return counts
+        key = (a.staff_id, a.date, a.order.venue.store_id)
+        row = existing[key]
+        owned = a.schedule_id == row.pk and a.schedule_status == 'created'
+        a.schedule, a.schedule_status = row, 'created' if key in created_keys or owned else 'exists'
+    Assignment.objects.bulk_update(assignments, ['schedule', 'schedule_status'])
+    return {'schedule': len(created_keys), 'no_store': no_store}
+
+
+@atomic
+def _apply_schedule_only(run, user, *, only_check=False):
+    fresh = PlanRun.objects.select_for_update().get(pk=run.pk)
+    if fresh.status not in (PlanRun.STATUS_DRAFT, PlanRun.STATUS_PARTIAL, PlanRun.STATUS_APPLIED):
+        return ApplyResult(False, 'locked', 'Расчёт сейчас применяется или откатывается')
+    check = validate_plan(fresh)
+    if not check.ok or check.checked:
+        return ApplyResult(False, 'validation', 'Проверьте назначения расчёта перед применением', validation=check, errors=check.errors)
+    _, needed = _schedule_targets(fresh)
+    missing = set(needed) - _existing_shifts(needed).keys()
+    if only_check:
+        if missing:
+            return ApplyResult(True, 'checked', f'В таблицах всё вписано. При применении в график будет добавлено смен: {len(missing)}.')
+        return ApplyResult(True, 'already', 'Всё уже применено в графике сотрудников и в таблицах. Делать нечего.')
+    notes = []
+    counts = {'sheet': 0, 'retoucher': 0, 'errors': [], **_sync_schedule(fresh, notes)}
+    _finish(fresh, user, counts=counts)
+    run.status = fresh.status
+    text = (f'Фотографы уже вписаны в таблицы. В график выездных добавлено смен: {counts["schedule"]}.'
+            if counts['schedule'] else 'Всё уже применено в графике сотрудников и в таблицах. Делать нечего.')
+    _log('Успешно', 'Да', f'Распределение №{run.pk}: {text}')
+    return ApplyResult(True, 'done' if counts['schedule'] else 'already', text, notes=notes, counts=counts)
 
 
 def _current_log(run: PlanRun) -> list:

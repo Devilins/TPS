@@ -7,8 +7,9 @@
 доступность в день (отпуск/отгул/больничный и окна времени), лимит заказов в день, отсутствие пересечений по времени и достаточный
 промежуток между заказами в разных центрах: дорога по маршрутам (минимум по вариантам пары) + буфер.
 
-Мягкие (штрафы, меньше - лучше): соответствие навыка сложности заказа (сложность центра + длительность + продление), знакомство
-фотографа с центром, равномерность нагрузки за неделю (пн-вс) с учётом доступных дней и навыка, время в дороге, лишнее дробление заказа.
+Приоритеты: заполнение свободных заказов без нарушения ограничений, минимизация недостатка навыка,
+максимальная загрузка сильных до лимита, сложные точки сильным; затем знакомство с центром,
+нагрузка недели, время в дороге и лишнее дробление заказа. Недельное выравнивание вторично к навыку.
 Нагрузка недели считается по ВСЕЙ неделе, а не по периоду расчёта: распределение обычно запускают на один день вперёд, и сколько
 заказов у фотографа на неделе, расчёт сам знать не может. Поэтому заказы недели вне периода (уже назначенные в таблицах) приходят
 извне (`week_load`), а доступные дни недели берутся из графика выходов за всю неделю.
@@ -399,6 +400,23 @@ class Planner:
     def total_cost(self) -> float:
         return self._local_cost(self.staff, self.order_parts)
 
+    def _priority_cost(self, sids, order_ids):
+        """Недостаток навыка → загрузка сильных → вторичные штрафы.
+
+        Доли работы не дают дополнительного бонуса за дробление одного заказа.
+        Недельное выравнивание не может вытеснить более сильного фотографа.
+        """
+        shortage = priority = alignment = 0.0
+        for sid in set(sids):
+            staff = self.staff[sid]
+            for part in self._planned(sid):
+                total = sum(self.by_key[key].work_minutes for key in self.order_parts[part.order_id])
+                share = part.work_minutes / max(1, total)
+                shortage += max(0, self.need[part.key] - staff.skill) ** 2 * share
+                priority -= staff.skill * share
+                alignment -= staff.skill * self.need[part.key] * share
+        return (round(shortage, 9), round(priority, 9), round(alignment, 9), round(self._local_cost(sids, order_ids), 9))
+
     # --- алгоритм -----------------------------------------------------------------------------------------------------
 
     def _candidates(self, part: PlanPart) -> list[PlanStaff]:
@@ -408,12 +426,12 @@ class Planner:
         """Изменение штрафа при переносе части (проверку жёстких ограничений вызывающий делает сам); состояние не меняется"""
         old_sid = self.owner[part.key]
         sids = [x for x in (old_sid, new_sid) if x is not None]
-        before = self._local_cost(sids, [part.order_id])
+        before = self._priority_cost(sids, [part.order_id])
         self._place(part, new_sid)
-        after = self._local_cost(sids, [part.order_id])
+        after = self._priority_cost(sids, [part.order_id])
         self._place(part, old_sid)
         # округляем: общие слагаемые (нагрузка недели вне периода) при вычитании дают шум ~1e-14, а он не должен решать ничью
-        return round(after - before, 9)
+        return tuple(round(a - b, 9) for a, b in zip(after, before))
 
     def _greedy(self):
         def sort_key(p: PlanPart):
@@ -433,7 +451,7 @@ class Planner:
             best = None
             for t in self._candidates(part):
                 delta = self._delta_move(part, t.id)
-                if delta < -EPS and (best is None or (delta, -t.skill, t.id) < best):
+                if delta < (0, 0, 0, 0) and (best is None or (delta, -t.skill, t.id) < best):
                     best = (delta, -t.skill, t.id)
             if best:
                 self._place(part, best[2])
@@ -450,10 +468,10 @@ class Planner:
                     continue
                 if not self._swap_feasible(p, q, sp, sq):
                     continue
-                before = self._local_cost([sp, sq], [p.order_id, q.order_id])
+                before = self._priority_cost([sp, sq], [p.order_id, q.order_id])
                 self._place(p, sq), self._place(q, sp)
-                after = self._local_cost([sp, sq], [p.order_id, q.order_id])
-                if after < before - EPS:
+                after = self._priority_cost([sp, sq], [p.order_id, q.order_id])
+                if after < before:
                     improved = True
                 else:
                     self._place(p, sp), self._place(q, sq)
@@ -552,6 +570,7 @@ class Planner:
                              f'{", с учётом длительности" if need > part.venue_difficulty else ""}): {level}')
         seen = self.familiarity.get((s.id, part.venue_id), 0)
         entry.reasons.append(f'Уже работал в этом центре: {seen} зак.' if seen else 'В этом центре раньше не работал')
+        entry.reasons.append('Приоритет: сложные заказы сильным фотографам, затем максимальная загрузка по навыку до дневного лимита')
         if parts_note:
             entry.reasons.append(parts_note)
         a = s.avail(part.date)
@@ -595,8 +614,8 @@ class Planner:
             if self._reject(t, part, self.items[t.id][part.date]) is None:
                 feasible.append((self._delta_move(part, t.id), t))
         entry.candidates = len(feasible) + 1
-        feasible.sort(key=lambda x: (round(x[0], 6), -x[1].skill, x[1].id))
-        entry.alternatives = [f'{t.name}: штраф {"+" if d >= 0 else ""}{d:.1f}' for d, t in feasible[:2]]
+        feasible.sort(key=lambda x: (x[0], -x[1].skill, x[1].id))
+        entry.alternatives = [f'{t.name}: штраф (вторичный) {d[-1]:+.1f}, навык {t.skill}' for d, t in feasible[:2]]
         entry.rejected = self._rejections(part, sid)
         entry.cost = entry.breakdown['skill'] + entry.breakdown['unfamiliar']
         if feasible:

@@ -97,12 +97,20 @@
         <div class="card-header"><b>Нагрузка по фотографам</b></div>
         <div class="table-responsive">
             <table class="table table-sm table-bordered align-middle mb-0">
-                <thead><tr><th>Фотограф</th><th>Заказов</th><th>Частей</th><th>Часов съёмки</th></tr></thead>
+                <thead><tr><th>Фотограф</th><th>Заказы по времени</th><th>Часов съёмки</th></tr></thead>
                 <tbody>
                     {% for r in load_rows %}
-                    <tr><td>{{ r.staff }}</td><td>{{ r.orders }}</td><td>{{ r.parts }}</td><td>{{ r.hours }}</td></tr>
+                    <tr><td>{{ r.staff }}</td><td>
+                        {% for item in r.items %}
+                        <div><span class="text-muted">{{ item.date|date:"d.m.Y" }}</span>
+                            {{ item.venue }} {{ item.time }}
+                            {% if item.fixed %}<span class="badge text-bg-secondary">из таблицы</span>
+                            {% elif item.confirmed %}<span class="badge text-bg-primary">подтверждён</span>{% endif %}
+                        </div>
+                        {% endfor %}
+                    </td><td>{{ r.hours }}</td></tr>
                     {% empty %}
-                    <tr><td colspan="4" class="text-center text-muted">Никому не назначено</td></tr>
+                    <tr><td colspan="3" class="text-center text-muted">Никому не назначено</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
@@ -149,6 +157,7 @@
                                     <option value="" selected>— не назначен —</option>
                                     {% for s in staff_choices %}<option value="{{ s.pk }}">{{ s }}</option>{% endfor %}
                                 </select>
+                                {% include 'schauto/includes/staff_confirmation.html' %}
                                 {% endif %}
                                 {% for e in a.errors %}<div class="small text-danger">{{ e }}</div>{% endfor %}
                             </td>
@@ -170,11 +179,12 @@
                     <div class="col"><b>Предлагаемое распределение</b>
                         {% if can_edit %}<span class="small text-muted">- исполнителя можно поменять в списке; сохраните изменения перед переходом на другую страницу</span>{% endif %}
                     </div>
-                    {% if can_edit %}
-                    <div class="col-auto">
-                        <button type="submit" name="action" value="save" class="btn btn-sm btn-outline-primary">Сохранить изменения</button>
+                    {% if can_apply %}
+                    <div class="col-auto d-flex flex-wrap gap-2">
+                        {% if can_edit %}<button type="submit" name="action" value="save" class="btn btn-sm btn-outline-primary">Сохранить изменения</button>{% endif %}
                         <button type="submit" name="action" value="check" class="btn btn-sm btn-outline-secondary">Проверить</button>
-                        <button type="submit" name="action" value="apply" class="btn btn-sm btn-success"
+                        {% if can_replan %}<button type="submit" name="action" value="replan" class="btn btn-sm btn-outline-primary">Перераспределить</button>{% endif %}
+                        <button type="submit" name="action" value="apply" class="btn btn-sm btn-success" style="margin-left: 16px;"
                                 onclick="return confirm('Применить распределение?\n\nПроверки будут выполнены, после чего фотографы будут вписаны в Google-таблицы и в график работы.');">Применить распределение</button>
                     </div>
                     {% endif %}
@@ -206,6 +216,7 @@
                                     <option value="">— не назначен —</option>
                                     {% for s in staff_choices %}<option value="{{ s.pk }}"{% if s.pk == a.staff_id %} selected{% endif %}>{{ s }}</option>{% endfor %}
                                 </select>
+                                {% include 'schauto/includes/staff_confirmation.html' %}
                                 {% else %}<b>{{ a.staff }}</b>{% endif %}
                                 {% if a.edited %}<div class="small text-warning-emphasis">изменено вручную{% if a.auto_staff %} (расчёт предлагал: {{ a.auto_staff }}){% endif %}</div>{% endif %}
                                 {% for e in a.errors %}<div class="small text-danger">{{ e }}</div>{% endfor %}
@@ -290,4 +301,33 @@
     </div>
     {% endif %}
 </div>
+<style>
+    #plan-form input[name=confirm]:checked { background-color: #b77900; border-color: #b77900; }
+</style>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const form = document.getElementById('plan-form');
+    if (!form) return;
+    let dirty = false;
+    form.addEventListener('change', function (event) {
+        dirty = true;
+        if (event.target.matches('input[name="photographer_confirm"]')) {
+            form.elements['photographer_touched_' + event.target.value].value = '1';
+        }
+        if (event.target.matches('select[name^="staff_"]')) {
+            const id = event.target.name.slice(6);
+            const box = form.querySelector('input[name="photographer_confirm"][value="' + id + '"]');
+            if (box) {
+                box.disabled = !event.target.value;
+                box.checked = !!event.target.value;
+                form.elements['photographer_touched_' + id].value = '';
+            }
+        }
+    });
+    form.addEventListener('submit', function () { dirty = false; });
+    window.addEventListener('beforeunload', function (event) {
+        if (dirty) { event.preventDefault(); event.returnValue = ''; }
+    });
+});
+</script>
 {% endblock %}

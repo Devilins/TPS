@@ -14,6 +14,7 @@ from tph_system.models import ImplEvents, Schedule, Staff, WorkVacSchedule
 from .availability import day_availability
 from .models import Assignment, PhotoOrder, PlanRun, Route, Venue
 from .planner import PlanPart, PlannerConfig, PlanStaff, config_to_dict, plan
+from .workload import part_timing
 
 MAX_SPAN_DAYS = 62            # дольше планировать за один расчёт не даём: вся неделя-две заказов и так видна
 SCHEDULE_HISTORY_DAYS = 365   # смены на фототочке за этот срок считаются знакомством с центром
@@ -115,13 +116,16 @@ def week_load(date_from: date, date_to: date, staff_ids: list[int]) -> dict[tupl
     outside = Q(date__lt=date_from) | Q(date__gt=date_to)
     counts: Counter = Counter()
     base = PhotoOrder.objects.filter(date__range=(start, end), status=PhotoOrder.STATUS_ASSIGNED).filter(outside)
-    for staff_id, day in base.filter(photographer_id__in=staff_ids).values_list('photographer_id', 'date'):
+    seen = set()
+    for oid, staff_id, day in base.filter(photographer_id__in=staff_ids).values_list('pk', 'photographer_id', 'date'):
         counts[(staff_id, day.isocalendar()[:2])] += 1
+        seen.add((oid, staff_id))
     members = PhotoOrder.photographers.through.objects.filter(
         staff_id__in=staff_ids, photoorder__date__range=(start, end), photoorder__status=PhotoOrder.STATUS_ASSIGNED
     ).filter(Q(photoorder__date__lt=date_from) | Q(photoorder__date__gt=date_to))
-    for staff_id, day in members.values_list('staff_id', 'photoorder__date'):
-        counts[(staff_id, day.isocalendar()[:2])] += 1
+    for oid, staff_id, day in members.values_list('photoorder_id', 'staff_id', 'photoorder__date'):
+        if (oid, staff_id) not in seen:
+            counts[(staff_id, day.isocalendar()[:2])] += 1
     return dict(counts)
 
 
@@ -201,8 +205,11 @@ def collect(date_from: date, date_to: date) -> PlanningData:
 
 def _fixed_display(data: PlanningData) -> list[dict]:
     names = {s.id: s.name for s in data.staff}
+    orders = PhotoOrder.objects.in_bulk({p.order_id for _, p in data.fixed})
     rows = [{'staff': names[sid], 'staff_id': sid, 'date': p.date.isoformat(), 'start': _hm(p.start), 'end': _hm(p.end),
-             'venue': p.venue_name, 'order_id': p.order_id, 'part': f'{p.part_no}/{p.parts_total}'} for sid, p in data.fixed]
+             'venue': p.venue_name, 'order_id': p.order_id, 'part': f'{p.part_no}/{p.parts_total}',
+             'minutes': p.work_minutes,
+             'time': part_timing(orders[p.order_id], p.part_no, p.start, p.end)[0]} for sid, p in data.fixed]
     return sorted(rows, key=lambda r: (r['date'], r['start'], r['staff_id']))
 
 

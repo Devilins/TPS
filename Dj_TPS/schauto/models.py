@@ -326,6 +326,8 @@ class Assignment(models.Model):
                               verbose_name="Исполнитель")
     auto_staff = models.ForeignKey(Staff, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
                                    verbose_name="Предложено расчётом")
+    staff_confirmed = models.BooleanField(default=False, verbose_name='Фотограф подтверждён')
+    staff_confirmation_signature = models.CharField(max_length=64, blank=True, default='', verbose_name='Подпись подтверждения фотографа')
     need = models.FloatField(default=0, verbose_name="Сложность части заказа")
     cost = models.FloatField(default=0, verbose_name="Штраф по навыку и знанию центра")
     candidates = models.PositiveSmallIntegerField(default=0, verbose_name="Подходило фотографов")

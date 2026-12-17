@@ -1,0 +1,8 @@
+<input type="hidden" name="photographer_shown" value="{{ a.pk }}">
+<input type="hidden" name="previous_staff_{{ a.pk }}" value="{{ a.staff_id|default_if_none:'' }}">
+<input type="hidden" name="photographer_touched_{{ a.pk }}" value="">
+<label class="d-block small text-primary mt-1">
+    <input type="checkbox" class="form-check-input me-1" name="photographer_confirm" value="{{ a.pk }}"
+           {% if a.staff_confirmed %}checked{% endif %}{% if not a.staff_id %} disabled{% endif %}>
+    Подтвердить фотографа
+</label>

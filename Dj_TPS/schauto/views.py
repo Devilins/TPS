@@ -11,6 +11,7 @@ from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.db.transaction import atomic
 from django.views.decorators.http import require_http_methods
 from django.views.generic import DeleteView, UpdateView
 
@@ -28,6 +29,9 @@ from .parsers import PEOPLE_SEPARATOR, norm_person, norm_place
 from .applying import (ConfirmResult, PlanNotDeletable, allowed_staff, apply_plan, delete_plan, rollback_plan, save_confirmations,
                        save_edits, validate_plan)
 from .planning import run_plan
+from .replanning import replan
+from .workload import part_timing
+from .confirmations import photographer_signature
 from .routes_io import RoutesImportError, MAX_ERRORS_SHOWN, export_routes_csv, import_routes_csv
 
 
@@ -470,9 +474,33 @@ def plan_detail(request, pk):
         row = load.setdefault(a.staff_id, {'staff': a.staff, 'orders': set(), 'parts': 0, 'minutes': 0})
         row['orders'].add(a.order_id)
         row['parts'] += 1
-        row['minutes'] += a.end_min - a.start_min
+        row['minutes'] += part_timing(a.order, a.part_no, a.start_min, a.end_min)[1]
+    for a in assigned:
+        load[a.staff_id].setdefault('items', []).append({
+            'date': a.date, 'start': a.start_min, 'venue': str(a.order.venue),
+            'time': part_timing(a.order, a.part_no, a.start_min, a.end_min)[0], 'confirmed': a.staff_confirmed, 'fixed': False,
+            'key': (a.order_id, a.part_no),
+        })
+    fixed_staff = Staff.objects.in_bulk({f['staff_id'] for f in run.fixed})
+    for f in run.fixed:
+        sid = f['staff_id']
+        row = load.setdefault(sid, {'staff': fixed_staff.get(sid) or f['staff'],
+                                   'orders': set(), 'parts': 0, 'minutes': 0, 'items': []})
+        key = (f['order_id'], int(f.get('part', '1/1').split('/')[0]))
+        if any(item['key'] == key for item in row.get('items', [])):
+            continue
+        row['orders'].add(f['order_id'])
+        row['parts'] += 1
+        start = sum(int(x) * k for x, k in zip(f['start'].split(':'), (60, 1)))
+        end = sum(int(x) * k for x, k in zip(f['end'].split(':'), (60, 1)))
+        row['minutes'] += f.get('minutes', end - start)
+        row.setdefault('items', []).append(dict(date=date.fromisoformat(f['date']), start=start,
+                                              venue=f['venue'], time=f.get('time', f"{f['start']}–{f['end']}"),
+                                              fixed=True, confirmed=False, key=key))
+    for r in load.values():
+        r['items'].sort(key=lambda i: (i['date'], i['start'], i['venue'], i['key']))
     load_rows = sorted(({**r, 'orders': len(r['orders']), 'hours': round(r['minutes'] / 60, 1)} for r in load.values()),
-                       key=lambda r: (-r['orders'], str(r['staff'])))
+                       key=lambda r: str(r['staff']))
 
     staff_id = request.GET.get('staff', '')
     shown = [a for a in assigned if str(a.staff_id) == staff_id] if staff_id else assigned
@@ -483,11 +511,13 @@ def plan_detail(request, pk):
     return render(request, 'schauto/plan_detail.html', {
         'title': 'Распределение выездных', 'run': run, 'unassigned': unassigned, 'load_rows': load_rows,
         'page_obj': page_obj, 'paginator': paginator, 'base_qs': params.urlencode(), 'count': len(shown),
-        'staff_filter': staff_id, 'staff_options': [(r['staff'].pk, str(r['staff'])) for r in load_rows],
+        'staff_filter': staff_id, 'staff_options': [(sid, str(r['staff'])) for sid, r in sorted(load.items(), key=lambda x: str(x[1]['staff']))],
         'fixed_rows': [{**f, 'date': date.fromisoformat(f['date'])} for f in run.fixed],
         'check': check, 'can_edit': can_edit, 'staff_choices': list(allowed_staff()) if can_edit else [],
+        'can_apply': request.user.has_perm('schauto.run_planning') and (run.editable or run.status == PlanRun.STATUS_APPLIED),
         'can_rollback': request.user.has_perm('schauto.run_planning') and run.rollbackable,
         'can_delete': request.user.has_perm('schauto.run_planning') and run.deletable,
+        'can_replan': can_edit and run.status == PlanRun.STATUS_DRAFT and not any(a.is_done or a.schedule_status == 'created' for a in all_items),
         'problem_rows': sum(1 for a in all_items if a.errors or a.softs),
         'shortfalls': sorted(p.shortfall for p in check.unconfirmed.values()) if check else [],
     })
@@ -495,7 +525,9 @@ def plan_detail(request, pk):
 
 def _report_apply(request, result):
     """Итог проверки/применения - уведомлениями пользователю"""
-    if result.ok:
+    if result.ok and result.stage == 'already':
+        messages.info(request, result.message)
+    elif result.ok:
         messages.success(request, result.message)
     else:
         messages.error(request, result.message)
@@ -513,9 +545,10 @@ def _report_apply(request, result):
 @login_required
 @permission_required(perm='schauto.run_planning', raise_exception=True)
 @require_http_methods(['POST'])
+@atomic
 def plan_action(request, pk):
     """Сохранить правки исполнителей / проверить / применить распределение"""
-    run = get_object_or_404(PlanRun, pk=pk)
+    run = get_object_or_404(PlanRun.objects.select_for_update(), pk=pk)
     back = reverse('schauto:plan_detail', args=[run.pk])
     query = {k: request.POST[k] for k in ('page', 'staff') if request.POST.get(k, '').isdigit()}
     if query:
@@ -541,7 +574,7 @@ def plan_action(request, pk):
             messages.error(request, 'Удаление не выполнено из-за ошибки, подробности в журнале «Ошибки в работе системы»')
             return redirect(back)
         return redirect('schauto:plan')
-    if not run.editable:
+    if not run.editable and not (run.status == PlanRun.STATUS_APPLIED and action in ('check', 'apply')):
         messages.error(request, 'Этот расчёт уже применён или применяется - править и применять его нельзя')
         return redirect(back)
 
@@ -550,7 +583,29 @@ def plan_action(request, pk):
     shown, ticked = request.POST.getlist('shown'), request.POST.getlist('confirm')
     upto = int(request.POST['upto']) if action == 'confirm_upto' and request.POST.get('upto', '').isdigit() else None
     try:
+        if not run.editable:
+            _report_apply(request, apply_plan(run, request.user, only_check=(action == 'check')))
+            return redirect(back)
         changed = save_edits(run, changes) if changes else 0
+        pins_changed = 0
+        visible = {int(x) for x in request.POST.getlist('photographer_shown') if x.isdigit()}
+        confirmed = {int(x) for x in request.POST.getlist('photographer_confirm') if x.isdigit()}
+        for a in run.assignments.filter(pk__in=visible):
+            if not a.is_done:
+                # Ручная смена фотографа закрепляется даже при отправке формы без JS.
+                manually_changed = a.pk in changes and a.staff_id is not None and a.pk not in confirmed
+                previous = request.POST.get(f'previous_staff_{a.pk}')
+                manually_changed = manually_changed and previous is not None and previous != str(a.staff_id)
+                manually_changed = manually_changed and request.POST.get(f'photographer_touched_{a.pk}') != '1'
+                value = a.staff_id is not None and (a.pk in confirmed or manually_changed)
+                if a.staff_confirmed != value:
+                    a.staff_confirmed = value
+                    a.staff_confirmation_signature = photographer_signature(a) if value else ''
+                    a.save(update_fields=['staff_confirmed', 'staff_confirmation_signature'])
+                    pins_changed += 1
+        if pins_changed:
+            ImplEvents.objects.create(event_type='Schauto_Plan_Pin', status='Успешно', solved='Да',
+                                      event_message=f'Распределение №{run.pk}: изменено подтверждений фотографов {pins_changed}.')
         if changed:
             messages.info(request, f'Изменено исполнителей: {changed}')
         done = ConfirmResult()
@@ -564,12 +619,20 @@ def plan_action(request, pk):
                 messages.info(request, f'Снято подтверждений: {done.revoked}')
             if action == 'confirm_upto' and not done.confirmed:
                 messages.info(request, f'Нет неподтверждённых проблем, где не хватает не больше {upto} мин')
-        if action in ('check', 'apply'):
+        if action == 'replan':
+            replan(run, request.user)
+            messages.success(request, 'Распределение пересчитано. Подтверждённые фотографы сохранены. Проверь результат перед применением.')
+        elif action in ('check', 'apply'):
             _report_apply(request, apply_plan(run, request.user, only_check=(action == 'check')))
-        elif changed or done.confirmed or done.revoked:
+        elif changed or pins_changed or done.confirmed or done.revoked:
             messages.success(request, 'Изменения сохранены. Перед применением нажмите «Проверить» или «Применить распределение».')
         elif not (action == 'confirm_upto'):
             messages.info(request, 'Изменений нет')
+    except ValueError as e:
+        ImplEvents.objects.create(event_type='Schauto_Plan_Replan' if action == 'replan' else 'Schauto_Plan_Edit',
+                                  status='Бизнес ошибка', solved='Нет',
+                                  event_message=f'Распределение №{run.pk}: {e}'[:900])
+        messages.error(request, str(e))
     except Exception as e:  # бизнес-операция: сбой попадает в журнал, а не в 500
         ImplEvents.objects.create(event_type='Schauto_Plan_Apply', status='Системная ошибка', solved='Нет',
                                   event_message=f'Распределение №{run.pk}: операция «{action}» не выполнена: {e!r}'[:900])
